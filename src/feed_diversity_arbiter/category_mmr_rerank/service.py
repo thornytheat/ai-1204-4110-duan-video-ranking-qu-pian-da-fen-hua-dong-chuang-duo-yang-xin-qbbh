@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+from ..author_window_cap.contracts import SubjectResolver
 from ..author_window_cap.service import AuthorWindowCapService
 from .contracts import (
     MmrCandidate,
@@ -48,11 +49,19 @@ class CategoryMmrRerankService:
         candidates: Sequence[MmrCandidate],
         *,
         slate_size: int,
+        subject_resolver: SubjectResolver | None = None,
     ) -> MmrRerankResult:
-        """Select a diversified slate respecting sliding-window category caps and M4 spacing."""
+        """Select a diversified slate respecting sliding-window category caps and M4 spacing.
+
+        ``subject_resolver`` (M8) folds merged accounts onto one occupying subject for
+        author spacing/quota, so a confirmed merge can never consume two authors' caps.
+        """
         spacing_predicate = None
         if self.author_cap_service is not None:
             cap_svc = self.author_cap_service
+
+            def _resolve(author_id: str) -> str:
+                return subject_resolver(author_id) if subject_resolver is not None else author_id
 
             def _check(
                 selected_authors: list[str],
@@ -60,12 +69,17 @@ class CategoryMmrRerankService:
                 cand: MmrCandidate,
                 in_slate_counts: dict[str, int],
             ) -> bool:
+                candidate_subject = _resolve(cand.author_id)
+                subject_selected = [_resolve(aid) for aid in selected_authors]
+                subject_in_slate_counts = {
+                    _resolve(aid): count for aid, count in in_slate_counts.items()
+                }
                 verdict = cap_svc.check_slot_spacing(
-                    selected_authors=selected_authors,
+                    selected_authors=subject_selected,
                     selected_topics=selected_topics,
-                    candidate_author=cand.author_id,
+                    candidate_author=candidate_subject,
                     candidate_topic=cand.topic_id,
-                    in_slate_author_counts=in_slate_counts,
+                    in_slate_author_counts=subject_in_slate_counts,
                     prior_author_hits=cand.prior_author_hits,
                 )
                 return verdict.allowed

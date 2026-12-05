@@ -16,10 +16,16 @@ from .feed_slate_recorder.service import FeedSlateRecorderService
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL journal status"},
     {"method": "GET", "path": "/routes", "summary": "Machine-readable API route catalog"},
-    {"method": "POST", "path": "/api/rerank", "summary": "Execute M1-M7 short-video rerank and record slate"},
+    {"method": "POST", "path": "/api/rerank", "summary": "Execute M1-M8 short-video rerank and record slate"},
     {"method": "POST", "path": "/api/trends/update", "summary": "Upsert viral topic half-life windows in SQLite WAL"},
     {"method": "GET", "path": "/api/slates", "summary": "Query persisted feed slate audit history"},
     {"method": "GET", "path": "/api/slates/{slate_id}", "summary": "Fetch full persisted slate detail and items"},
+    {"method": "POST", "path": "/api/author-merges/register", "summary": "Register a pending two-account author identity merge"},
+    {"method": "POST", "path": "/api/author-merges/confirm", "summary": "Confirm a merge and stamp its occupation-effective point"},
+    {"method": "POST", "path": "/api/author-merges/revoke", "summary": "Revoke a merge so later slates restore two-account occupation"},
+    {"method": "GET", "path": "/api/author-merges", "summary": "List author identity merge records, optionally filtered by author_id"},
+    {"method": "GET", "path": "/api/author-merges/{merge_id}", "summary": "Fetch one merge record with its append-only audit events"},
+    {"method": "POST", "path": "/api/author-merges/adjudicate", "summary": "Adjudicate author attribution at a point in time without rewriting history"},
 )
 
 
@@ -103,6 +109,69 @@ def dispatch_feed_api(
             if detail is None:
                 return 404, {"error": "SLATE_NOT_FOUND", "message": f"Slate not found: {slate_id}"}
             return 200, detail.to_dict()
+
+        merge_svc = service.merge_registry_service
+
+        if verb == "POST" and path == "/api/author-merges/register":
+            payload = _decode_json_body(body_bytes)
+            record = merge_svc.register_merge(
+                primary_author_id=str(payload["primary_author_id"]),
+                secondary_author_id=str(payload["secondary_author_id"]),
+                requested_ts=float(payload["requested_ts"]),
+                merge_id=str(payload["merge_id"]).strip() if payload.get("merge_id") else None,
+            )
+            return 200, record.to_dict()
+
+        if verb == "POST" and path == "/api/author-merges/confirm":
+            payload = _decode_json_body(body_bytes)
+            effective = (
+                float(payload["effective_ts"]) if payload.get("effective_ts") is not None else None
+            )
+            record = merge_svc.confirm_merge(
+                str(payload["merge_id"]),
+                confirmed_ts=float(payload["confirmed_ts"]),
+                effective_ts=effective,
+            )
+            return 200, record.to_dict()
+
+        if verb == "POST" and path == "/api/author-merges/revoke":
+            payload = _decode_json_body(body_bytes)
+            record = merge_svc.revoke_merge(
+                str(payload["merge_id"]),
+                revoked_ts=float(payload["revoked_ts"]),
+            )
+            return 200, record.to_dict()
+
+        if verb == "GET" and path == "/api/author-merges":
+            author_id = query.get("author_id", [None])[0]
+            records = merge_svc.list_merges(author_id=author_id)
+            return 200, {
+                "count": len(records),
+                "merges": [record.to_dict() for record in records],
+            }
+
+        if verb == "POST" and path == "/api/author-merges/adjudicate":
+            payload = _decode_json_body(body_bytes)
+            author_ids = payload.get("author_ids")
+            if not isinstance(author_ids, list) or not author_ids:
+                raise FeedValidationError("Field 'author_ids' must be a non-empty JSON list")
+            verdict = merge_svc.adjudicate_slate(
+                [str(a) for a in author_ids],
+                request_ts=float(payload["request_ts"]),
+            )
+            return 200, verdict.to_dict()
+
+        if verb == "GET" and path.startswith("/api/author-merges/"):
+            merge_id = path[len("/api/author-merges/") :].strip()
+            if not merge_id or "/" in merge_id:
+                return 404, {"error": "NOT_FOUND", "message": f"Unknown route: {path}"}
+            record = merge_svc.get_merge(merge_id)
+            if record is None:
+                return 404, {"error": "MERGE_NOT_FOUND", "message": f"Merge not found: {merge_id}"}
+            return 200, {
+                "merge": record.to_dict(),
+                "events": [event.to_dict() for event in merge_svc.list_events(merge_id)],
+            }
 
         return 404, {"error": "NOT_FOUND", "message": f"Unsupported endpoint: {verb} {path}"}
 

@@ -8,6 +8,7 @@ from typing import Any
 
 from ..author_window_cap.contracts import ExposureRecord
 from ..author_window_cap.service import AuthorWindowCapService
+from ..author_merge_registry.service import AuthorMergeRegistryService
 from ..category_mmr_rerank.contracts import MmrCandidate, RankedSlateEntry
 from ..category_mmr_rerank.service import CategoryMmrRerankService
 from ..cold_creator_boost.contracts import ColdCreatorCandidate
@@ -124,6 +125,7 @@ def execute_rerank_pipeline(
     author_cap_service: AuthorWindowCapService,
     mmr_service: CategoryMmrRerankService,
     cold_boost_service: ColdCreatorBoostService,
+    merge_registry_service: AuthorMergeRegistryService | None = None,
 ) -> tuple[SlateAuditReport, list[RankedSlateEntry], list[ColdCreatorCandidate]]:
     """Run M1 -> M2 -> M3 -> M4 -> M5 -> M6 pipeline and prepare state propagation."""
     if not request.user_id:
@@ -136,6 +138,22 @@ def execute_rerank_pipeline(
         raise FeedValidationError("slate_size must be non-negative")
 
     warnings: list[str] = []
+
+    # M8: point-in-time identity resolution. Only confirmed merges whose effective_ts
+    # has been reached bind; pending keeps two accounts separate, revoked restores them.
+    # The resolver only folds attribution for reads — historical rows stay untouched.
+    resolution_cache: dict[str, str] = {}
+
+    def _subject_resolver(author_id: str) -> str:
+        if author_id not in resolution_cache:
+            if merge_registry_service is None:
+                resolution_cache[author_id] = author_id
+            else:
+                resolution_cache[author_id] = merge_registry_service.resolve_author(
+                    author_id,
+                    request_ts=request.request_ts,
+                ).subject_author_id
+        return resolution_cache[author_id]
 
     # M1: Causal IPS debiasing & heterogeneous rank fusion (TRAP-42, TRAP-50)
     debias_res = ips_service.debias_from_dicts(request.candidates, request_ts=request.request_ts)
@@ -152,10 +170,13 @@ def execute_rerank_pipeline(
     topic_ids = [item.topic_id for item in valid_scored]
     decay_evals = decay_service.evaluate_many(topic_ids, query_ts=request.request_ts)
 
-    # M4: Persisted SQLite WAL rolling-window author/topic cap & fatigue evaluation
+    # M4: Persisted SQLite WAL rolling-window author/topic cap & fatigue evaluation.
+    # M8 folds merged accounts onto one occupying subject in the snapshot without
+    # rewriting author_impressions; raw per-account counts remain available for audit.
     window_snapshot = author_cap_service.load_window_snapshot(
         request.user_id,
         request_ts=request.request_ts,
+        subject_resolver=_subject_resolver,
     )
 
     mmr_pool: list[MmrCandidate] = []
@@ -166,7 +187,7 @@ def execute_rerank_pipeline(
         decay_ev = decay_evals[item.topic_id]
         cap_dec = author_cap_service.evaluate_candidate(
             item_id=item.item_id,
-            author_id=item.author_id,
+            author_id=_subject_resolver(item.author_id),
             topic_id=item.topic_id,
             snapshot=window_snapshot,
         )
@@ -213,12 +234,19 @@ def execute_rerank_pipeline(
     if valid_scored and not mmr_pool:
         warnings.append("all_candidates_suppressed_by_rolling_window_cap")
 
-    # M5: Sliding-window category MMR reranking (TRAP-43 safe metrics)
-    mmr_result = mmr_service.rerank(mmr_pool, slate_size=slate_size)
+    # M5: Sliding-window category MMR reranking (TRAP-43 safe metrics). M8 makes the
+    # in-slate author spacing/quota checks run on the occupying subject, not raw accounts.
+    mmr_result = mmr_service.rerank(
+        mmr_pool,
+        slate_size=slate_size,
+        subject_resolver=_subject_resolver,
+    )
     if mmr_result.relaxed_slots > 0:
         warnings.append(f"mmr_relaxed_{mmr_result.relaxed_slots}_slots_due_to_pool_skew")
 
-    # M6: Cold-start creator slot conservation & guaranteed slot injection (TRAP-24)
+    # M6: Cold-start creator slot conservation & guaranteed slot injection (TRAP-24).
+    # M8 de-duplicates historical consumption and in-slate grants per occupying subject
+    # so merged accounts cannot take two creators' cold-start quota; no quota is refunded.
     already_selected_ids = {e.item_id for e in mmr_result.entries if e.is_cold_creator}
     cold_plan = cold_boost_service.plan_allocation(
         cold_pool,
@@ -226,6 +254,7 @@ def execute_rerank_pipeline(
         user_segment=request.user_segment,
         already_selected_item_ids=already_selected_ids,
         author_cap_config=author_cap_service.config,
+        subject_resolver=_subject_resolver,
     )
 
     final_entries, granted_cold = _inject_cold_creators(
@@ -235,12 +264,27 @@ def execute_rerank_pipeline(
         slate_size,
     )
 
-    # Recompute final TRAP-43 safe metrics and M4 spacing compliance on the finalized slate
+    # Recompute final TRAP-43 safe metrics and M4 spacing compliance on the finalized slate.
+    # M8 audits author spacing on occupying subjects while entries retain raw author ids.
     final_metrics = mmr_service.evaluate_metrics(final_entries, mmr_pool)
     spacing_audit = author_cap_service.audit_slate_spacing(
         [e.author_id for e in final_entries],
         [e.topic_id for e in final_entries],
+        subject_resolver=_subject_resolver,
     )
+
+    # M8: explain attribution for every author actually served on this slate.
+    # The block is only attached when at least one merge is registered, so ordinary
+    # slates without any merge case keep a null attribution payload.
+    merge_attribution = None
+    if merge_registry_service is not None and final_entries:
+        known_merges = merge_registry_service.list_merges()
+        if known_merges:
+            verdict = merge_registry_service.adjudicate_slate(
+                [e.author_id for e in final_entries],
+                request_ts=request.request_ts,
+            )
+            merge_attribution = verdict.to_dict()
 
     # Propagate state back to M4 and M6 in SQLite WAL when persist_state=True
     impressions_written = 0
@@ -317,5 +361,6 @@ def execute_rerank_pipeline(
             "viral_topics_evaluated": len(decay_evals),
         },
         warnings=tuple(warnings),
+        merge_attribution=merge_attribution,
     )
     return report, final_entries, granted_cold

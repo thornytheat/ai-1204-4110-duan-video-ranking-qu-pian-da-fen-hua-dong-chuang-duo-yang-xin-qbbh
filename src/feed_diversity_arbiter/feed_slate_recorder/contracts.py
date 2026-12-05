@@ -18,6 +18,7 @@ class SlateRerankRequest:
     slate_id: str | None = None
     persist_state: bool = True
     snapshot_path: str | None = None
+    idempotency_key: str | None = None
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> SlateRerankRequest:
@@ -33,6 +34,9 @@ class SlateRerankRequest:
             slate_id=str(payload["slate_id"]).strip() if payload.get("slate_id") else None,
             persist_state=bool(payload.get("persist_state", True)),
             snapshot_path=str(payload["snapshot_path"]) if payload.get("snapshot_path") else None,
+            idempotency_key=(
+                str(payload["idempotency_key"]).strip() if payload.get("idempotency_key") else None
+            ),
         )
 
 
@@ -56,6 +60,7 @@ class SlateAuditReport:
     state_propagated: dict[str, int]
     snapshot_written: str | None = None
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    merge_attribution: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +81,7 @@ class SlateAuditReport:
             "state_propagated": dict(self.state_propagated),
             "snapshot_written": self.snapshot_written,
             "warnings": list(self.warnings),
+            "merge_attribution": dict(self.merge_attribution) if self.merge_attribution else None,
         }
 
 

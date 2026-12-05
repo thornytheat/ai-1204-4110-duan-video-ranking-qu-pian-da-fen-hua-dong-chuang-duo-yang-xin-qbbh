@@ -122,6 +122,72 @@ class TestEndToEndArbiter(unittest.TestCase):
         st_unk, _ = dispatch_feed_api(self.service, "GET", "/api/unknown")
         self.assertEqual(st_unk, 404)
 
+    def test_dispatch_author_merge_lifecycle_and_adjudication(self) -> None:
+        """M8 merge register/confirm/adjudicate/revoke routes enforce single-subject occupation."""
+        register_body = json.dumps(
+            {
+                "primary_author_id": "keep_author",
+                "secondary_author_id": "old_author",
+                "requested_ts": 1000.0,
+            }
+        ).encode()
+        st_reg, body_reg = dispatch_feed_api(
+            self.service, "POST", "/api/author-merges/register", register_body
+        )
+        self.assertEqual(st_reg, 200)
+        self.assertEqual(body_reg["status"], "pending")
+        merge_id = body_reg["merge_id"]
+
+        # Idempotent registration retry returns the same record without a duplicate event.
+        st_retry, body_retry = dispatch_feed_api(
+            self.service, "POST", "/api/author-merges/register", register_body
+        )
+        self.assertEqual(st_retry, 200)
+        self.assertEqual(body_retry["merge_id"], merge_id)
+
+        st_conf, body_conf = dispatch_feed_api(
+            self.service,
+            "POST",
+            "/api/author-merges/confirm",
+            json.dumps(
+                {"merge_id": merge_id, "confirmed_ts": 1100.0, "effective_ts": 1200.0}
+            ).encode(),
+        )
+        self.assertEqual(st_conf, 200)
+        self.assertEqual(body_conf["status"], "confirmed")
+
+        adjudicate_body = json.dumps(
+            {"request_ts": 1300.0, "author_ids": ["keep_author", "old_author", "solo_author"]}
+        ).encode()
+        st_adj, body_adj = dispatch_feed_api(
+            self.service, "POST", "/api/author-merges/adjudicate", adjudicate_body
+        )
+        self.assertEqual(st_adj, 200)
+        self.assertEqual(body_adj["merged_subjects"], ["keep_author"])
+        subjects = {r["original_author_id"]: r["subject_author_id"] for r in body_adj["resolutions"]}
+        self.assertEqual(subjects["old_author"], "keep_author")
+        self.assertEqual(subjects["solo_author"], "solo_author")
+
+        st_det, body_det = dispatch_feed_api(
+            self.service, "GET", f"/api/author-merges/{merge_id}"
+        )
+        self.assertEqual(st_det, 200)
+        self.assertEqual([e["action"] for e in body_det["events"]], ["register", "confirm"])
+
+        st_rev, body_rev = dispatch_feed_api(
+            self.service,
+            "POST",
+            "/api/author-merges/revoke",
+            json.dumps({"merge_id": merge_id, "revoked_ts": 1400.0}).encode(),
+        )
+        self.assertEqual(st_rev, 200)
+        self.assertEqual(body_rev["status"], "revoked")
+
+        st_missing, _ = dispatch_feed_api(
+            self.service, "GET", "/api/author-merges/merge_missing"
+        )
+        self.assertEqual(st_missing, 404)
+
     def test_live_threading_http_server_serves_healthz_and_rerank(self) -> None:
         """Real stdlib ThreadingHTTPServer answers live HTTP requests over loopback."""
         server = create_http_server("127.0.0.1", 0, self.service)

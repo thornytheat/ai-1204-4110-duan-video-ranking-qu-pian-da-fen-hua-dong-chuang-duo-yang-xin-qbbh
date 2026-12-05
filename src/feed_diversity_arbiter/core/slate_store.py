@@ -58,6 +58,13 @@ class PersistenceConflictError(ArbiterError):
     http_status = 409
 
 
+class IdentityMergeError(ArbiterError):
+    """Raised when author identity merge registration or state transitions are illegal."""
+
+    error_code = "IDENTITY_MERGE_ERROR"
+    http_status = 422
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS viral_topics (
     topic_id TEXT PRIMARY KEY,
@@ -130,6 +137,46 @@ CREATE TABLE IF NOT EXISTS slate_items (
     is_cold_creator INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (slate_id, rank_pos),
     FOREIGN KEY (slate_id) REFERENCES feed_slates (slate_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS author_identity_merges (
+    merge_id TEXT PRIMARY KEY,
+    primary_author_id TEXT NOT NULL,
+    secondary_author_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'confirmed', 'revoked')),
+    requested_ts REAL NOT NULL,
+    effective_ts REAL,
+    confirmed_ts REAL,
+    revoked_ts REAL,
+    updated_ts REAL NOT NULL,
+    CHECK (primary_author_id <> secondary_author_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_author_merges_primary
+    ON author_identity_merges (primary_author_id);
+
+CREATE INDEX IF NOT EXISTS idx_author_merges_secondary
+    ON author_identity_merges (secondary_author_id);
+
+CREATE TABLE IF NOT EXISTS author_merge_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    merge_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('register', 'confirm', 'revoke')),
+    actor_author_id TEXT NOT NULL,
+    target_author_id TEXT NOT NULL,
+    status_before TEXT NOT NULL,
+    status_after TEXT NOT NULL,
+    event_ts REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_author_merge_events_merge
+    ON author_merge_events (merge_id, event_ts);
+
+CREATE TABLE IF NOT EXISTS idempotent_requests (
+    request_key TEXT PRIMARY KEY,
+    request_kind TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_ts REAL NOT NULL
 );
 """
 

@@ -7,6 +7,7 @@ from .contracts import (
     CapDecision,
     ExposureRecord,
     SpacingViolation,
+    SubjectResolver,
     WindowExposureSnapshot,
 )
 from .service import AuthorWindowCapService
@@ -17,5 +18,6 @@ __all__ = [
     "CapDecision",
     "ExposureRecord",
     "SpacingViolation",
+    "SubjectResolver",
     "WindowExposureSnapshot",
 ]

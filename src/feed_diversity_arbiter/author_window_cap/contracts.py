@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
+
+# A subject resolver maps a raw author_id to the occupying attribution subject
+# at a point in time. Identity merge (M8) supplies this; M4 stays decoupled.
+SubjectResolver = Callable[[str], str]
 
 
 @dataclass(frozen=True)
@@ -53,7 +57,13 @@ class ExposureRecord:
 
 @dataclass(frozen=True)
 class WindowExposureSnapshot:
-    """Aggregated author and topic exposure counts inside [request_ts - lookback_sec, request_ts)."""
+    """Aggregated author and topic exposure counts inside [request_ts - lookback_sec, request_ts).
+
+    ``author_counts`` holds counts on the attribution subject actually occupying
+    the window (two merged accounts are folded onto one subject when a merge is
+    confirmed and effective). ``raw_author_counts`` keeps the pre-merge per-account
+    counts so historical attribution stays explainable and is never rewritten.
+    """
 
     user_id: str
     window_start_ts: float
@@ -61,6 +71,7 @@ class WindowExposureSnapshot:
     author_counts: dict[str, int]
     topic_counts: dict[str, int]
     total_impressions: int
+    raw_author_counts: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +81,7 @@ class WindowExposureSnapshot:
             "author_counts": dict(self.author_counts),
             "topic_counts": dict(self.topic_counts),
             "total_impressions": self.total_impressions,
+            "raw_author_counts": dict(self.raw_author_counts or {}),
         }
 
 

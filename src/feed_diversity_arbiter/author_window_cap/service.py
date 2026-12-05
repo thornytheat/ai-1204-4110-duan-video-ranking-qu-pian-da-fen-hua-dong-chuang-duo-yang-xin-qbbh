@@ -10,6 +10,7 @@ from .contracts import (
     CapDecision,
     ExposureRecord,
     SpacingViolation,
+    SubjectResolver,
     WindowExposureSnapshot,
 )
 from .sliding_cap_guard import (
@@ -33,11 +34,24 @@ class AuthorWindowCapService:
         section = dict(raw_cfg.get("author_window_cap", raw_cfg))
         return cls(db=db, config=AuthorCapConfig.from_mapping(section))
 
-    def load_window_snapshot(self, user_id: str, *, request_ts: float) -> WindowExposureSnapshot:
-        """Query exposures in half-open lookback [request_ts - lookback_sec, request_ts)."""
+    def load_window_snapshot(
+        self,
+        user_id: str,
+        *,
+        request_ts: float,
+        subject_resolver: SubjectResolver | None = None,
+    ) -> WindowExposureSnapshot:
+        """Query exposures in half-open lookback [request_ts - lookback_sec, request_ts).
+
+        When ``subject_resolver`` is supplied, historical rows are aggregated onto
+        the occupying attribution subject (M8 confirmed/effective merge) without
+        rewriting any row. Pending/revoked merges resolve to the original account,
+        so the two accounts keep occupying separately.
+        """
         if not user_id or not user_id.strip():
             raise FeedValidationError("user_id must be non-empty")
         window_start = request_ts - self.config.lookback_sec
+        raw_author_counts: dict[str, int] = {}
         author_counts: dict[str, int] = {}
         topic_counts: dict[str, int] = {}
         total = 0
@@ -56,7 +70,9 @@ class AuthorWindowCapService:
             total += 1
             aid = str(row["author_id"])
             tid = str(row["topic_id"])
-            author_counts[aid] = author_counts.get(aid, 0) + 1
+            raw_author_counts[aid] = raw_author_counts.get(aid, 0) + 1
+            subject = subject_resolver(aid) if subject_resolver is not None else aid
+            author_counts[subject] = author_counts.get(subject, 0) + 1
             if tid and tid != "none":
                 topic_counts[tid] = topic_counts.get(tid, 0) + 1
 
@@ -67,6 +83,7 @@ class AuthorWindowCapService:
             author_counts=author_counts,
             topic_counts=topic_counts,
             total_impressions=total,
+            raw_author_counts=raw_author_counts,
         )
 
     def evaluate_candidate(
@@ -134,5 +151,10 @@ class AuthorWindowCapService:
         self,
         authors: Sequence[str],
         topics: Sequence[str],
+        *,
+        subject_resolver: SubjectResolver | None = None,
     ) -> dict[str, int]:
-        return verify_slate_spacing_compliance(authors, topics, self.config)
+        subjects = (
+            [subject_resolver(aid) for aid in authors] if subject_resolver is not None else list(authors)
+        )
+        return verify_slate_spacing_compliance(subjects, topics, self.config)

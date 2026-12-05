@@ -222,6 +222,55 @@ def _run_history(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _run_merge_register(args: argparse.Namespace) -> dict[str, Any]:
+    svc = _build_service(args.db_path, args.config_path)
+    record = svc.merge_registry_service.register_merge(
+        primary_author_id=args.primary_author,
+        secondary_author_id=args.secondary_author,
+        requested_ts=args.requested_ts,
+        merge_id=args.merge_id,
+    )
+    return record.to_dict()
+
+
+def _run_merge_confirm(args: argparse.Namespace) -> dict[str, Any]:
+    svc = _build_service(args.db_path, args.config_path)
+    record = svc.merge_registry_service.confirm_merge(
+        args.merge_id,
+        confirmed_ts=args.confirmed_ts,
+        effective_ts=args.effective_ts,
+    )
+    return record.to_dict()
+
+
+def _run_merge_revoke(args: argparse.Namespace) -> dict[str, Any]:
+    svc = _build_service(args.db_path, args.config_path)
+    record = svc.merge_registry_service.revoke_merge(
+        args.merge_id,
+        revoked_ts=args.revoked_ts,
+    )
+    return record.to_dict()
+
+
+def _run_merge_list(args: argparse.Namespace) -> dict[str, Any]:
+    svc = _build_service(args.db_path, args.config_path)
+    records = svc.merge_registry_service.list_merges(author_id=args.author_id)
+    return {
+        "count": len(records),
+        "merges": [record.to_dict() for record in records],
+    }
+
+
+def _run_merge_adjudicate(args: argparse.Namespace) -> dict[str, Any]:
+    svc = _build_service(args.db_path, args.config_path)
+    payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    verdict = svc.merge_registry_service.adjudicate_slate(
+        [str(a) for a in payload["author_ids"]],
+        request_ts=float(payload["request_ts"]),
+    )
+    return verdict.to_dict()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="feed_diversity_arbiter",
@@ -244,6 +293,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_hist = sub.add_parser("history", help="List persisted slates from SQLite WAL")
     p_hist.add_argument("--user-id", default=None, help="Filter by user_id")
     p_hist.add_argument("--limit", type=int, default=20, help="Maximum records to return")
+
+    p_mreg = sub.add_parser("merge-register", help="Register a pending author identity merge")
+    p_mreg.add_argument("--primary-author", required=True, help="Surviving author account id")
+    p_mreg.add_argument("--secondary-author", required=True, help="Absorbed author account id")
+    p_mreg.add_argument("--requested-ts", type=float, required=True, help="Registration timestamp")
+    p_mreg.add_argument("--merge-id", default=None, help="Optional explicit merge id")
+
+    p_mconf = sub.add_parser("merge-confirm", help="Confirm a merge and set its effective point")
+    p_mconf.add_argument("merge_id", help="Merge record id")
+    p_mconf.add_argument("--confirmed-ts", type=float, required=True, help="Confirmation timestamp")
+    p_mconf.add_argument("--effective-ts", type=float, default=None, help="Occupation-effective timestamp")
+
+    p_mrev = sub.add_parser("merge-revoke", help="Revoke a merge; later slates restore two accounts")
+    p_mrev.add_argument("merge_id", help="Merge record id")
+    p_mrev.add_argument("--revoked-ts", type=float, required=True, help="Revocation timestamp")
+
+    p_mlist = sub.add_parser("merge-list", help="List author identity merge records")
+    p_mlist.add_argument("--author-id", default=None, help="Filter by an author account id")
+
+    p_madj = sub.add_parser(
+        "merge-adjudicate",
+        help="Adjudicate author attribution at a point in time without rewriting history",
+    )
+    p_madj.add_argument("--input", required=True, help="JSON file with request_ts and author_ids")
     return parser
 
 
@@ -256,6 +329,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "rerank": _run_rerank,
         "decay-update": _run_decay_update,
         "history": _run_history,
+        "merge-register": _run_merge_register,
+        "merge-confirm": _run_merge_confirm,
+        "merge-revoke": _run_merge_revoke,
+        "merge-list": _run_merge_list,
+        "merge-adjudicate": _run_merge_adjudicate,
     }
     try:
         output = handlers[args.command](args)

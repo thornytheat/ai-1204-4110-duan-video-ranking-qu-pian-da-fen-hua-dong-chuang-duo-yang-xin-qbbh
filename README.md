@@ -13,6 +13,7 @@
 - **M5 `category_mmr_rerank`**：滑动窗类目打散 Maximal Marginal Relevance（MMR）重排引擎，并内置空候选池与零正例安全的 `NDCG@K`、`ILAD`、类目熵与基尼系数计算。
 - **M6 `cold_creator_boost`**：基于 `Decimal` 最大余额法（Hamilton 配额）的冷启动创作者保量槽位分配器，保证跨分层整数槽位严格守恒，并将冷启动配额台账持久化至 SQLite WAL。
 - **M7 `feed_slate_recorder`**：端到端重排编排器与终排审计记录器，在输出终排序列时同步更新作者频控、冷启动配额台账、热点状态评估与终排明细表，并支持原子 JSON 快照落盘。
+- **M8 `author_merge_registry`**：作者号合并生命周期（待确认 / 已确认生效 / 已撤销）与时点归属裁定器。按确认状态与 `effective_ts` 只读折叠作者频控与冷启扶持的占用主体，历史推荐单与台账永不改写；合并未确认或撤销后两号分别占用，确认生效后下一次推荐单仅按一个主体占用，并对相同输入提供幂等重试。
 
 ## 目录结构
 
@@ -35,9 +36,10 @@ src/feed_diversity_arbiter/
   category_mmr_rerank/             # M5 滑动窗类目 MMR 打散与安全指标
   cold_creator_boost/              # M6 冷启动创作者整数槽位守恒分配
   feed_slate_recorder/             # M7 终排编排、状态传播与审计存储
+  author_merge_registry/           # M8 作者号合并生命周期、时点归属裁定与幂等
   cli.py                           # argparse 命令行入口
   api.py                           # 纯标准库 ThreadingHTTPServer 与路由分发器
-tests/                             # 8 个 unittest 测试文件（每模块独立测试 + 端到端测试）
+tests/                             # 10 个 unittest 测试文件（每模块独立测试 + 端到端/合并集成测试）
 ```
 
 ## 快速运行（零第三方依赖）
@@ -63,6 +65,12 @@ PYTHONPATH=src python3 -m feed_diversity_arbiter.cli degraded
 PYTHONPATH=src python3 -m feed_diversity_arbiter.cli --db-path data/local.sqlite3 decay-update --input sample_data/trend_lifecycle_updates.json
 PYTHONPATH=src python3 -m feed_diversity_arbiter.cli --db-path data/local.sqlite3 rerank --input sample_data/short_video_candidates.json --snapshot data/latest_slate.json
 PYTHONPATH=src python3 -m feed_diversity_arbiter.cli --db-path data/local.sqlite3 history --limit 10
+
+# 作者号合并：登记 -> 确认并设定生效时点 -> 时点归属裁定 -> 撤销（后续推荐单恢复两号占用）
+PYTHONPATH=src python3 -m feed_diversity_arbiter.cli --db-path data/local.sqlite3 merge-register --primary-author creator_keep --secondary-author creator_old --requested-ts 1764828000
+PYTHONPATH=src python3 -m feed_diversity_arbiter.cli --db-path data/local.sqlite3 merge-confirm merge_xxxxxxxxxxxx --confirmed-ts 1764828300 --effective-ts 1764828600
+PYTHONPATH=src python3 -m feed_diversity_arbiter.cli --db-path data/local.sqlite3 merge-list
+PYTHONPATH=src python3 -m feed_diversity_arbiter.cli --db-path data/local.sqlite3 merge-revoke merge_xxxxxxxxxxxx --revoked-ts 1764829000
 ```
 
 ### 3. 启动 HTTP API 服务

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
-from ..author_window_cap.contracts import AuthorCapConfig
+from ..author_window_cap.contracts import AuthorCapConfig, SubjectResolver
 from ..core import SlateDatabase
 from .contracts import (
     ColdBoostConfig,
@@ -32,8 +32,19 @@ class ColdCreatorBoostService:
         section = dict(raw_cfg.get("cold_creator_boost", raw_cfg))
         return cls(db=db, config=ColdBoostConfig.from_mapping(section))
 
-    def load_creator_consumption(self, user_segment: str) -> dict[str, int]:
-        """Return historical consumed cold slots per creator_id within a user segment."""
+    def load_creator_consumption(
+        self,
+        user_segment: str,
+        *,
+        subject_resolver: SubjectResolver | None = None,
+    ) -> dict[str, int]:
+        """Return historical consumed cold slots per occupying subject within a segment.
+
+        Raw ledger rows keep their original creator_id. When a subject resolver is
+        supplied (M8 confirmed/effective merge), both merged accounts fold onto the
+        surviving subject so cold-start quota cannot be double-counted; no quota is
+        refunded and no historical ledger row is rewritten.
+        """
         with self.db.connect() as conn:
             rows = conn.execute(
                 """
@@ -43,7 +54,12 @@ class ColdCreatorBoostService:
                 """,
                 (user_segment,),
             ).fetchall()
-        return {str(row["creator_id"]): int(row["consumed_slots"]) for row in rows}
+        aggregated: dict[str, int] = {}
+        for row in rows:
+            raw_creator = str(row["creator_id"])
+            subject = subject_resolver(raw_creator) if subject_resolver is not None else raw_creator
+            aggregated[subject] = aggregated.get(subject, 0) + int(row["consumed_slots"])
+        return aggregated
 
     def list_ledger(self, user_segment: str | None = None) -> list[CreatorLedgerEntry]:
         with self.db.connect() as conn:
@@ -85,10 +101,19 @@ class ColdCreatorBoostService:
         user_segment: str,
         already_selected_item_ids: set[str] | None = None,
         author_cap_config: AuthorCapConfig | None = None,
+        subject_resolver: SubjectResolver | None = None,
     ) -> ColdSlotAllocationPlan:
-        """Compute TRAP-24 conserved tier quotas and choose fair under-served cold creators."""
+        """Compute TRAP-24 conserved tier quotas and choose fair under-served cold creators.
+
+        With a subject resolver (M8), historical consumption is read per occupying
+        subject and in-slate de-duplication also runs on that subject, so two merged
+        accounts can never consume more than one creator's cold-start quota.
+        """
         already_selected = already_selected_item_ids or set()
-        prior_consumed = self.load_creator_consumption(user_segment)
+        prior_consumed = self.load_creator_consumption(
+            user_segment,
+            subject_resolver=subject_resolver,
+        )
 
         by_tier: dict[str, list[ColdCreatorCandidate]] = {}
         for cand in cold_candidates:
@@ -97,10 +122,13 @@ class ColdCreatorBoostService:
             tier = cand.creator_tier if cand.creator_tier in self.config.tier_weights else "new_rising"
             by_tier.setdefault(tier, []).append(cand)
 
+        def _subject_of(author_id: str) -> str:
+            return subject_resolver(author_id) if subject_resolver is not None else author_id
+
         for tier in by_tier:
             # Prefer creators with lower historical consumption, breaking ties by score then item_id
             by_tier[tier].sort(
-                key=lambda c: (prior_consumed.get(c.author_id, 0), -c.effective_score, c.item_id)
+                key=lambda c: (prior_consumed.get(_subject_of(c.author_id), 0), -c.effective_score, c.item_id)
             )
 
         eligible_total = sum(len(v) for v in by_tier.values())
@@ -113,7 +141,7 @@ class ColdCreatorBoostService:
         )
 
         selected: list[ColdCreatorCandidate] = []
-        used_authors: set[str] = set()
+        used_subjects: set[str] = set()
         min_gap = author_cap_config.min_author_slot_gap if author_cap_config else 1
 
         for tier in sorted(self.config.tier_weights):
@@ -123,10 +151,17 @@ class ColdCreatorBoostService:
             for cand in pool:
                 if picked_for_tier >= quota:
                     break
-                if min_gap > 0 and cand.author_id in used_authors:
+                cand_subject = _subject_of(cand.author_id)
+                # M8 (only when a subject resolver is present): an occupying subject that
+                # already holds cold-start consumption cannot take a second account's quota
+                # after a confirmed merge. Without a resolver the legacy rotation behavior,
+                # which merely deprioritizes served creators, is preserved exactly.
+                if subject_resolver is not None and prior_consumed.get(cand_subject, 0) > 0:
+                    continue
+                if min_gap > 0 and cand_subject in used_subjects:
                     continue
                 selected.append(cand)
-                used_authors.add(cand.author_id)
+                used_subjects.add(cand_subject)
                 picked_for_tier += 1
 
         slices = tuple(

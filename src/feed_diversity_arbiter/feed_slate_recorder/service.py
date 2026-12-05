@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..author_window_cap.service import AuthorWindowCapService
+from ..author_merge_registry.service import AuthorMergeRegistryService
 from ..category_mmr_rerank.contracts import RankedSlateEntry
 from ..category_mmr_rerank.service import CategoryMmrRerankService
 from ..cold_creator_boost.service import ColdCreatorBoostService
@@ -45,6 +46,7 @@ class FeedSlateRecorderService:
             author_cap_service=self.author_cap_service,
         )
         self.cold_boost_service = ColdCreatorBoostService.from_config_dict(self.db, self.config)
+        self.merge_registry_service = AuthorMergeRegistryService(self.db)
 
     @classmethod
     def from_paths(
@@ -70,7 +72,19 @@ class FeedSlateRecorderService:
         return self.decay_service.upsert_topics(specs, updated_ts=updated_ts)
 
     def rerank_and_record(self, request: SlateRerankRequest) -> SlateAuditReport:
-        """Run full M1..M6 pipeline, propagate WAL state, and persist slate provenance."""
+        """Run full M1..M6 + M8 pipeline, propagate WAL state, and persist slate provenance.
+
+        Idempotency: when the request carries an ``idempotency_key``, a repeated request
+        returns the stored response without re-running the pipeline, so retries never
+        double-count author frequency caps or cold-start quota and never refund quota.
+        Without a key, slate_id uniqueness in feed_slates still blocks duplicate writes.
+        """
+        idempotency_key = request.idempotency_key
+        if idempotency_key:
+            cached = self._load_idempotent_response(idempotency_key)
+            if cached is not None:
+                return cached
+
         report, final_entries, _ = execute_rerank_pipeline(
             request,
             default_slate_size=self.default_slate_size,
@@ -80,6 +94,7 @@ class FeedSlateRecorderService:
             author_cap_service=self.author_cap_service,
             mmr_service=self.mmr_service,
             cold_boost_service=self.cold_boost_service,
+            merge_registry_service=self.merge_registry_service,
         )
 
         snapshot_str: str | None = None
@@ -103,12 +118,55 @@ class FeedSlateRecorderService:
                 state_propagated=report.state_propagated,
                 snapshot_written=snapshot_str,
                 warnings=report.warnings,
+                merge_attribution=report.merge_attribution,
             )
 
         if request.persist_state:
             self._persist_slate_record(report, final_entries)
 
+        if idempotency_key:
+            self._store_idempotent_response(idempotency_key, report)
         return report
+
+    def _load_idempotent_response(self, request_key: str) -> SlateAuditReport | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT response_json FROM idempotent_requests WHERE request_key = ?",
+                (request_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(str(row["response_json"]))
+        return SlateAuditReport(
+            slate_id=payload["slate_id"],
+            user_id=payload["user_id"],
+            user_segment=payload["user_segment"],
+            request_ts=float(payload["request_ts"]),
+            slate_size_requested=int(payload["slate_size_requested"]),
+            entries=tuple(payload.get("entries", [])),
+            metrics=dict(payload.get("metrics", {})),
+            spacing_audit=dict(payload.get("spacing_audit", {})),
+            debias_summary=dict(payload.get("debias_summary", {})),
+            scorer_summary=dict(payload.get("scorer_summary", {})),
+            viral_decay_evaluations=dict(payload.get("viral_decay_evaluations", {})),
+            cap_suppressed_items=tuple(payload.get("cap_suppressed_items", [])),
+            cold_allocation=dict(payload.get("cold_allocation", {})),
+            state_propagated=dict(payload.get("state_propagated", {})),
+            snapshot_written=payload.get("snapshot_written"),
+            warnings=tuple(payload.get("warnings", [])),
+            merge_attribution=payload.get("merge_attribution"),
+        )
+
+    def _store_idempotent_response(self, request_key: str, report: SlateAuditReport) -> None:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO idempotent_requests (request_key, request_kind, response_json, created_ts)
+                VALUES (?, 'rerank', ?, ?)
+                ON CONFLICT(request_key) DO NOTHING
+                """,
+                (request_key, json.dumps(report.to_dict(), ensure_ascii=False, sort_keys=True), time.time()),
+            )
 
     def _persist_slate_record(
         self,
